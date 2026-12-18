@@ -11,7 +11,9 @@
     config.yaml or .env, or to repair the service settings. In order it:
       1. checks the PC: administrator, logger folder outside OneDrive, config.yaml present,
          NSSM 2.24-101 or newer, no other copy of the logger running; lists any old way of
-         starting the logger (Startup folder, scheduled task, Run key) that should be removed
+         starting the logger (Startup folder, scheduled task, Run key) that should be removed;
+         makes the folder holding the logger and nssm.exe (C:\aqms) changeable by
+         administrators only, since the service runs its programs as SYSTEM
       2. creates .venv if missing (refusing the Microsoft Store Python, which a service cannot
          run) and installs requirements.txt
       3. checks that config.yaml loads (devices, secrets from .env)
@@ -148,6 +150,33 @@ function Find-OldStarters {
     $found
 }
 
+# well-known SIDs, so this also works on a Windows that is not in English
+$SidAdmins = '*S-1-5-32-544'
+$SidSystem = '*S-1-5-18'
+$SidUsers = '*S-1-5-32-545'
+
+function Invoke-Icacls([string[]]$Arguments) {
+    $r = Invoke-Native 'icacls.exe' $Arguments
+    if ($r.Code -ne 0) { Exit-NotInstalled "icacls $($Arguments -join ' ') failed: $($r.Text)" }
+}
+
+function Protect-Folder([string]$Path) {
+    # The service runs this folder's programs and code as SYSTEM, so only administrators may
+    # change them: a folder made at the root of C: lets every user modify it by default.
+    # Owner Administrators; Administrators + SYSTEM full control; Users read and run.
+    Invoke-Icacls @($Path, '/setowner', $SidAdmins, '/T', '/C', '/Q')
+    Invoke-Icacls @($Path, '/reset', '/Q')
+    Invoke-Icacls @($Path, '/inheritance:r', '/grant:r', "$($SidAdmins):(OI)(CI)F",
+                    "$($SidSystem):(OI)(CI)F", "$($SidUsers):(OI)(CI)RX", '/Q')
+    Invoke-Icacls @((Join-Path $Path '*'), '/reset', '/T', '/C', '/Q')   # all below inherit it
+}
+
+function Protect-File([string]$Path) {
+    # Administrators + SYSTEM only (secrets, and the lock that another user must not hold)
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType File -Path $Path | Out-Null }
+    Invoke-Icacls @($Path, '/inheritance:r', '/grant:r', "$($SidAdmins):F", "$($SidSystem):F", '/Q')
+}
+
 function Get-LastMinute {
     # newest stored minute (ISO UTC text, sorts as text), '' if none
     $r = Invoke-Native $script:VenvPython @('-m', 'aqms_logger.status', '--config', 'config.yaml',
@@ -187,16 +216,34 @@ if (-not (Test-Path -LiteralPath (Join-Path $LoggerDir '.env'))) {
 if ($Nssm) {
     if (-not (Test-Path -LiteralPath $Nssm -PathType Leaf)) { Exit-NotInstalled "$Nssm not found." }
 } else {
+    # not from PATH: the service would run as SYSTEM whatever nssm.exe is found first there
     $nextTo = Join-Path (Split-Path $LoggerDir -Parent) 'nssm.exe'
-    $onPath = Get-Command nssm.exe -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $nextTo -PathType Leaf) { $Nssm = $nextTo }
-    elseif ($onPath) { $Nssm = $onPath.Path }
     else {
         Exit-NotInstalled ("nssm.exe not found. Download NSSM 2.24-101 or newer from " +
                            "https://nssm.cc/download (pre-release builds), copy win64\nssm.exe to $nextTo.")
     }
 }
 $Nssm = (Resolve-Path -LiteralPath $Nssm).Path
+
+# Lock down the folder holding the logger and nssm.exe before running anything from it
+$AqmsDir = Split-Path $LoggerDir -Parent
+$protected = @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+if ($AqmsDir.Length -le 3 -or $AqmsDir -like "$env:SystemDrive\Users*" -or
+        @($protected | Where-Object { $AqmsDir -like "$_*" }).Count -gt 0) {
+    Exit-NotInstalled ("put the logger in a folder of its own, C:\aqms\logger (with nssm.exe in C:\aqms): " +
+                       "$AqmsDir gets administrator-only write access, which must not hit a drive, " +
+                       'a user profile or a Windows folder.')
+}
+$nssmDir = Split-Path $Nssm -Parent
+$nssmSafe = ($nssmDir -eq $AqmsDir) -or ($nssmDir -like "$AqmsDir\*") -or
+            (@($protected | Where-Object { $nssmDir -like "$_*" }).Count -gt 0)
+if (-not $nssmSafe) {
+    Exit-NotInstalled "copy nssm.exe to $AqmsDir\nssm.exe (a folder only administrators can change) and run this again."
+}
+Protect-Folder $AqmsDir
+Write-Ok "${AqmsDir}: only administrators can change it (owner Administrators, Users read only)"
+
 $nssmVersion = Get-NssmVersion $Nssm
 if ($null -eq $nssmVersion) {
     Write-Note "could not read the version of $Nssm - make sure it is 2.24-101 or newer."
@@ -243,7 +290,9 @@ Write-Step 'Python environment'
 $script:VenvPython = Join-Path $LoggerDir '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $script:VenvPython)) {
     if ($Python) { $base = @($Python) }
-    elseif (Get-Command py.exe -ErrorAction SilentlyContinue) { $base = @('py.exe', '-3') }
+    elseif (Test-Path -LiteralPath (Join-Path $env:windir 'py.exe')) {
+        $base = @((Join-Path $env:windir 'py.exe'), '-3')     # the all-users launcher
+    }
     else {
         Exit-NotInstalled ('no .venv and no Python found. Install Python 3 from python.org with ' +
                            '"Install for all users" (not the Microsoft Store), or pass -Python <python.exe>.')
@@ -294,6 +343,13 @@ try {
     }
     $station, $devices, $db = $r.Text.Split(' ')
     Write-Ok "station $station, $devices instrument(s), database $db"
+    # secrets and the single-instance lock: administrators and SYSTEM only (another user
+    # holding the lock would keep the service from starting)
+    $dbPath = $db
+    if (-not [IO.Path]::IsPathRooted($dbPath)) { $dbPath = Join-Path $LoggerDir $dbPath }
+    if (Test-Path -LiteralPath (Join-Path $LoggerDir '.env')) { Protect-File (Join-Path $LoggerDir '.env') }
+    Protect-File "$dbPath.lock"
+    Write-Ok '.env and the logger lock: administrators and SYSTEM only'
 
     # --- 4. service ------------------------------------------------------------------------
     Write-Step "Service $ServiceName"
@@ -369,7 +425,7 @@ try {
 
 Write-Host ''
 Write-Host 'Installed. Now test it like a power cut: restart the PC and do NOT log in. After ~5 minutes' -ForegroundColor Green
-Write-Host 'the dashboard should show new data. Then log in and check:' -ForegroundColor Green
+Write-Host 'the dashboard should show new data. Then log in and check (Command Prompt as administrator):' -ForegroundColor Green
 Write-Host "  cd $LoggerDir"
 Write-Host '  .venv\Scripts\python -m aqms_logger.status --config config.yaml'
 if ($health -ne 0) { exit 1 }

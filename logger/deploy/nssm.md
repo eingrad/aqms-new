@@ -58,11 +58,14 @@ settings.
 | AppStdout, AppStderr | `logs\logger.log`, rotated at 10 MB | one log, never fills the disk |
 | AppEnvironmentExtra | `PYTHONUTF8=1` | UTF-8 log lines |
 | `sc failure` | restart after 60 s (3 times, counter reset daily) | if NSSM itself dies |
+| Permissions on `C:\aqms` | owner Administrators; Administrators + SYSTEM full control; Users read only | the service runs `nssm.exe`, Python and the logger code from here as SYSTEM: a folder made at the root of C: lets every user change it, which would let any user run code as SYSTEM |
+| Permissions on `.env` and `<database>.lock` | Administrators + SYSTEM only | the MQTT password; and no other user can hold the lock that keeps the service from starting |
 
 View or change them by hand: `C:\aqms\nssm.exe edit AQMS-Logger`.
 
 ## 3. Acceptance test (once, after installing)
-Health check at any time (read only, safe while the logger runs):
+Health check at any time (read only, safe while the logger runs), from a Command Prompt
+opened **as administrator** (it reads `.env`, which only administrators can):
 ```
 cd C:\aqms\logger
 .venv\Scripts\python -m aqms_logger.status --config config.yaml
@@ -134,6 +137,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\window
 ```
 
 ## Notes
+- Only administrators can change `C:\aqms` after the installer has run (it sets this), so
+  copy new code and edit `config.yaml` / `.env` as administrator. The installer takes
+  `nssm.exe` only from `C:\aqms` (or `-Nssm`), never from PATH, and refuses a logger folder
+  directly on a drive, in a user profile or in a Windows folder.
 - Keep `C:\aqms\logger\` **outside** OneDrive so `.env`, `config.yaml`, and the SQLite
   buffer are not synced to the cloud.
 - One logger per database: a second copy (for example a commissioning spot read with
