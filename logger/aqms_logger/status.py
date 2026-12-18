@@ -3,7 +3,8 @@
     python -m aqms_logger.status --config C:\\aqms\\logger\\config.yaml
 
 Reads config.yaml and the logger's SQLite (read only, safe while the logger runs) and shows:
-  - the Windows service state (AQMS-Logger; --service "" to skip)
+  - the Windows service state (AQMS-Logger; --service "" to skip) and whether it starts at
+    boot by itself
   - how old the last stored minute is (the logger stores one row per minute)
   - how many rows still wait to be sent to the server (internet or MQTT down)
   - per instrument: its state in the last stored minute, how much of the last hour it
@@ -120,16 +121,50 @@ def service_state(name: str) -> str | None:
     return "NOT INSTALLED" if "1060" in out.stdout else "unknown"
 
 
+def parse_start_type(sc_qc_output: str) -> str | None:
+    """START_TYPE from `sc qc`: AUTO_START (DELAYED), AUTO_START, DEMAND_START, DISABLED."""
+    m = re.search(r"START_TYPE\s*:\s*\d+\s+(\w+)(\s+\(DELAYED\))?", sc_qc_output)
+    if not m:
+        return None
+    return m.group(1) + (" (DELAYED)" if m.group(2) else "")
+
+
+def service_start_type(name: str) -> str | None:
+    """How an installed Windows service starts, None if not checked or unknown."""
+    if not name or os.name != "nt":
+        return None
+    try:
+        out = subprocess.run(["sc", "qc", name], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_start_type(out.stdout)
+
+
+_INSTALL = r"deploy\windows\install-service.ps1"
+_AT_BOOT = {"AUTO_START (DELAYED)": "yes (delayed start)", "AUTO_START": "yes",
+            "DEMAND_START": "NO (started by hand only)", "DISABLED": "NO (disabled)"}
+
+
 def report(cfg: LoggerConfig, conn: sqlite3.Connection, now: datetime,
-           service: tuple[str, str] | None = None) -> tuple[list[str], list[str]]:
-    """(lines to print, problems). `service` is (name, state) or None."""
+           service: tuple[str, str] | None = None,
+           start_type: str | None = None) -> tuple[list[str], list[str]]:
+    """(lines to print, problems). `service` is (name, state) or None; `start_type` is the
+    service's START_TYPE (parse_start_type) or None if not known."""
     lines: list[str] = []
     problems: list[str] = []
     if service is not None:
         name, state = service
         lines.append(f"Service {name}:".ljust(28) + state)
-        if state != "RUNNING":
+        if state == "NOT INSTALLED":
+            problems.append(f"service {name} is not installed - nothing starts the logger after "
+                            f"a reboot or power cut (install it: {_INSTALL})")
+        elif state != "RUNNING":
             problems.append(f"service {name} is {state}")
+    if service is not None and start_type is not None:
+        lines.append("Starts at boot:".ljust(28) + _AT_BOOT.get(start_type, f"NO ({start_type})"))
+        if not start_type.startswith("AUTO_START"):
+            problems.append(f"service {name} is set to {start_type} - it will not start after a "
+                            f"reboot or power cut (fix: {_INSTALL})")
 
     conn.row_factory = sqlite3.Row
     columns = {r[1] for r in conn.execute("PRAGMA table_info(readings)")}
@@ -182,11 +217,30 @@ def _db_path(config_path: str, cfg: LoggerConfig) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(config_path)), path)
 
 
+def _print_last_minute(db: str) -> int:
+    conn = sqlite3.connect(db, timeout=5)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        newest = conn.execute("SELECT MAX(time) FROM readings").fetchone()[0]
+    except sqlite3.Error as exc:
+        print(f"Cannot read {db}: {exc}")
+        return 2
+    finally:
+        conn.close()
+    if newest is None:
+        return 2
+    print(newest)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="AQMS logger health check (read only)")
     ap.add_argument("--config", default="config.yaml", help="the logger's config.yaml")
     ap.add_argument("--db", help="SQLite file (default: sqlite_path of the config, next to it)")
     ap.add_argument("--service", default="AQMS-Logger", help='Windows service name ("" to skip)')
+    ap.add_argument("--last-minute", action="store_true",
+                    help="only print the newest stored minute (UTC) and exit, 2 if none yet "
+                         "(used by deploy/windows/install-service.ps1)")
     args = ap.parse_args(argv)
 
     try:
@@ -198,13 +252,16 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.exists(db):
         print(f"No logger database at {db} - has the logger run with this config?")
         return 2
+    if args.last_minute:
+        return _print_last_minute(db)
 
     state = service_state(args.service)
     service = (args.service, state) if state is not None else None
+    start_type = service_start_type(args.service) if state not in (None, "NOT INSTALLED") else None
     conn = sqlite3.connect(db, timeout=5)
     try:
         conn.execute("PRAGMA query_only = ON")
-        lines, problems = report(cfg, conn, datetime.now(timezone.utc), service)
+        lines, problems = report(cfg, conn, datetime.now(timezone.utc), service, start_type)
     except sqlite3.Error as exc:
         print(f"Cannot read {db}: {exc}")
         return 2

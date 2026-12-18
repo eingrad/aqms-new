@@ -34,7 +34,7 @@ Replacement data pipeline for the TNBJ air-quality station. Instruments are read
 - [x] GC — `synspec_gc` adapter for the Synspec Alpha 115 (CH4 / NMHC measured, THC = CH4 + NMHC calculated; ppb), read-only, commissioned ([docs/commissioning-gc.md](docs/commissioning-gc.md))
 - [x] Monitoring — `python -m aqms_logger.status` health check on the station PC; server `aqms-watchdog` sends Telegram / email alerts ([watchdog/README.md](watchdog/README.md))
 - [ ] 6 — hourly continuous aggregate + 75% validity + retention (schema.sql ready; enable on server)
-- [ ] 7 — service packaging (NSSM / systemd), docs
+- [ ] 7 — service packaging: Windows installer `logger/deploy/windows/install-service.ps1` (NSSM, starts at boot) and systemd unit are ready; on-site acceptance test pending ([logger/deploy/nssm.md](logger/deploy/nssm.md) section 3)
 
 ## Quick start (logger)
 ```bash
@@ -45,7 +45,13 @@ cp config.example.yaml config.yaml                # edit device IPs, station_id
 cp .env.example .env                              # put real MQTT/DB secrets here (NOT in git, NOT in OneDrive)
 python -m aqms_logger.main --config config.yaml
 ```
-Run it as a Windows service that starts at boot: [logger/deploy/nssm.md](logger/deploy/nssm.md).
+Run it as a Windows service that starts at boot (one command as administrator; details in
+[logger/deploy/nssm.md](logger/deploy/nssm.md)):
+```bash
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\windows\install-service.ps1
+```
+Only one copy of the logger runs per database: while the service runs, a console copy (such as
+the `--once` checks below) refuses to start, so `net stop AQMS-Logger` first.
 Is it running and getting data from every instrument? (read only, safe while it runs)
 ```bash
 python -m aqms_logger.status --config config.yaml
