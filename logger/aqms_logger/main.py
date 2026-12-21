@@ -5,21 +5,33 @@ minute (MinuteAggregator), then at the minute boundary store the 1-minute averag
 publish over MQTT (store-and-forward), and write the live value to Redis for the dashboard.
 
 `--once`: a single spot read (no averaging) for quick commissioning decode checks.
+
+Unattended start at boot (Windows service):
+  - one copy per database: a second copy exits (instance_lock), so a console run cannot
+    double up with the service;
+  - sampling is paced on the monotonic clock, so Windows setting the PC clock after boot
+    neither bursts the polling of the instruments nor pauses it;
+  - a minute is stored only if the PC clock is plausible (clock.MinuteGate): never stamped
+    before the newest stored minute or with a reset clock.
 """
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
+import sys
 import time
 from datetime import datetime, timezone
 
-from . import forwarder
+from . import __version__, forwarder
 from .adapters import build_adapter, device_parameters
 from .adapters.fpi_tcp import status_parameters as fpi_tcp_status_parameters
 from .adapters.synspec_gc import reductions as synspec_gc_reductions
 from .aggregator import MinuteAggregator
+from .clock import MinuteGate
 from .config import load_config
+from .instance_lock import AlreadyRunning, InstanceLock
 from .live_redis import LivePublisher
 from .mqtt_publisher import MqttPublisher
 from .storage import Storage
@@ -27,6 +39,8 @@ from .storage import Storage
 log = logging.getLogger("aqms_logger")
 
 _running = True
+LOCK_WAIT_SECONDS = 5.0     # wait this long for a copy that is just stopping (service restart)
+EXIT_ALREADY_RUNNING = 3
 
 
 def _configured_parameters(devices) -> list[str]:
@@ -81,10 +95,20 @@ def _finalize_minute(minute_dt, averaged, storage, publisher, live, cfg):
 
 
 def run(config_path: str, once: bool = False, no_mqtt: bool = False) -> None:
+    """Run the logger; raises AlreadyRunning if another copy uses the same database."""
     cfg = load_config(config_path)
-    log.info("station=%s devices=%d sample=%ss store=1min", cfg.station_id, len(cfg.devices),
-             cfg.sample_interval_seconds)
+    log.info("AQMS logger %s starting (pid %d, config %s): station=%s devices=%d sample=%ss "
+             "store=1min", __version__, os.getpid(), os.path.abspath(config_path),
+             cfg.station_id, len(cfg.devices), cfg.sample_interval_seconds)
+    lock = InstanceLock(cfg.sqlite_path)
+    lock.acquire(wait_seconds=LOCK_WAIT_SECONDS)
+    try:
+        _run(cfg, once, no_mqtt)
+    finally:
+        lock.release()
 
+
+def _run(cfg, once: bool, no_mqtt: bool) -> None:
     storage = Storage(cfg.sqlite_path)
     storage.ensure_param_columns(_configured_parameters(cfg.devices))
 
@@ -129,22 +153,31 @@ def run(config_path: str, once: bool = False, no_mqtt: bool = False) -> None:
         gc_last, gc_max = synspec_gc_reductions(cfg.devices)
         agg = MinuteAggregator(cfg.circular_params, cfg.last_params | gc_last,
                                cfg.max_params | fpi_tcp_status_parameters(cfg.devices) | gc_max)
+        newest = storage.latest_minute(cfg.station_id)
+        gate = MinuteGate(int(newest.timestamp()) if newest else None)
         current_minute = (int(time.time()) // 60) * 60
-        next_sample = time.time()
+        next_sample = time.monotonic()
         while _running:
             now = time.time()
             this_minute = (int(now) // 60) * 60
-            if this_minute > current_minute:
-                # finalize the minute that just ended (from the samples gathered in it)
+            if this_minute != current_minute:
+                # finalize the minute that just ended (from the samples gathered in it), or
+                # the one in progress if the PC clock was set back
                 minute_dt = datetime.fromtimestamp(current_minute, tz=timezone.utc)
-                _finalize_minute(minute_dt, agg.build(minute_dt), storage, publisher, live, cfg)
+                averaged = agg.build(minute_dt)
+                if gate.accept(current_minute):
+                    _finalize_minute(minute_dt, averaged, storage, publisher, live, cfg)
                 current_minute = this_minute
 
             agg.add(_read_all(adapters, datetime.fromtimestamp(now, tz=timezone.utc)))
 
+            # pace on the monotonic clock: a step of the PC clock neither bursts nor pauses the
+            # polling; after a slow round (an instrument timing out) go on from now, no catch-up
             next_sample += sample_interval
-            while _running and time.time() < next_sample:
-                time.sleep(min(0.5, next_sample - time.time()))
+            if next_sample < time.monotonic() - sample_interval:
+                next_sample = time.monotonic()
+            while _running and time.monotonic() < next_sample:
+                time.sleep(min(0.5, next_sample - time.monotonic()))
     finally:
         for adapter in adapters:
             adapter.close()
@@ -171,7 +204,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    run(args.config, once=args.once, no_mqtt=args.no_mqtt)
+    try:
+        run(args.config, once=args.once, no_mqtt=args.no_mqtt)
+    except AlreadyRunning as exc:
+        log.error("%s", exc)
+        sys.exit(EXIT_ALREADY_RUNNING)
 
 
 if __name__ == "__main__":

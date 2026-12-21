@@ -63,7 +63,11 @@ Foreground soak test:
 .venv\Scripts\python -m aqms_logger.main --config config.yaml
 ```
 Watch a few minutes of `N readings (M valid) → SQLite` and `forwarded K timestamp(s)`.
-Then install as a Windows service — see `logger/deploy/nssm.md`.
+Then stop it (Ctrl+C) and install it as a Windows service that starts at boot — one command
+as administrator, see `logger/deploy/nssm.md`:
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\windows\install-service.ps1
+```
 
 ## 7. Confirm hourly averages (after ~1 h)
 ```

@@ -6,74 +6,90 @@ The station PC is Windows, so the logger runs as a Windows service with
 - starts at boot **without anyone logging in**
 - restarts by itself if the logger crashes or exits
 - keeps running when a user logs off
-- comes back by itself after Windows Update reboots
+- comes back by itself after Windows Update reboots and power cuts (with section 4)
+
+Is it installed? In Command Prompt:
+```
+sc qc AQMS-Logger
+```
+`START_TYPE : 2 AUTO_START (DELAYED)` means installed and starting at boot.
+`OpenService FAILED 1060` means not installed: nothing starts the logger after a reboot.
 
 ## 1. Prepare (once)
+- **Python 3** from python.org, installed with **Install for all users**. Not the
+  Microsoft Store Python: a Windows service cannot run it.
+- Copy the repository's `logger\` folder to **`C:\aqms\logger\`** (outside OneDrive), then
+  in it: `copy config.example.yaml config.yaml` (station_id, instrument IPs) and
+  `copy .env.example .env` (the real MQTT password).
+- **NSSM 2.24-101 or newer**: from https://nssm.cc/download take a *pre-release* build and
+  copy its `win64\nssm.exe` to `C:\aqms\nssm.exe`. Not the 2.24 release: on Windows 10
+  (1703 and later) and Server 2016 and newer it may fail to start services.
+- Close any logger running in a console window (Ctrl+C in that window).
+
+## 2. Install or update the service
+In Command Prompt or PowerShell opened with **Run as administrator**:
 ```
-C:\aqms\logger\            <- copy the logger/ folder here (OUTSIDE OneDrive)
-python -m venv C:\aqms\logger\.venv
-C:\aqms\logger\.venv\Scripts\pip install -r C:\aqms\logger\requirements.txt
-copy config.example.yaml config.yaml   & edit device IPs / station_id
-copy .env.example .env                  & put the real MQTT secrets here
-mkdir C:\aqms\logger\logs
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\windows\install-service.ps1
 ```
-Download NSSM 2.24 from https://nssm.cc/download and copy `win64\nssm.exe` to `C:\aqms\nssm.exe`.
+[`install-service.ps1`](windows/install-service.ps1) checks the PC, creates `.venv` if needed
+and installs `requirements.txt`, checks that `config.yaml` loads, installs (or updates) the
+`AQMS-Logger` service with the settings below, starts it, waits until it stores a new minute,
+and ends with the health check. Exit code 0 = installed and healthy, 1 = installed but something
+needs attention (shown), 2 = stopped before installing (the reason is shown).
 
-Test once before installing (stop any logger already running in a window first):
-```
-cd C:\aqms\logger
-.venv\Scripts\python -m aqms_logger.main --config config.yaml --once --no-mqtt
-```
+It stops before installing, and says what to do, if: it is not run as administrator, the
+folder is inside OneDrive, `config.yaml` is missing or does not load, NSSM is older than
+2.24-101, `.venv` was made from the Microsoft Store Python, or the logger is already running
+outside the service. It also lists any old way of starting the logger it finds (Startup
+folder, scheduled task, Run key in the registry): remove those, the service replaces them.
 
-## 2. Install the service (Command Prompt **as Administrator**)
-```
-set NSSM=C:\aqms\nssm.exe
-%NSSM% install AQMS-Logger "C:\aqms\logger\.venv\Scripts\python.exe" "-m aqms_logger.main --config C:\aqms\logger\config.yaml"
-%NSSM% set AQMS-Logger AppDirectory C:\aqms\logger
-%NSSM% set AQMS-Logger DisplayName "AQMS Station Logger"
-%NSSM% set AQMS-Logger Description "Fidas / FPI / GC -> SQLite -> MQTT"
+Run it again whenever you like: it is also how to update (below) and how to repair the
+settings.
 
-rem start at boot, a little after the network is up
-%NSSM% set AQMS-Logger Start SERVICE_DELAYED_AUTO_START
+### What it sets
+| Setting | Value | Why |
+|---|---|---|
+| Start | Automatic (delayed) | starts at boot, about 2 min after Windows, once the network is up |
+| Account | LocalSystem | reaches the LAN analyzers and the internet; no password to expire |
+| Application / AppDirectory | `.venv\Scripts\python.exe` in `C:\aqms\logger` | |
+| AppParameters | `-m aqms_logger.main --config config.yaml` | relative to AppDirectory |
+| AppExit, AppRestartDelay | Restart, 10 s | restarts after any exit or crash |
+| AppStopMethodConsole | 10 s | Ctrl+C first: the logger closes the analyzers and SQLite and tells the watchdog "logger stopped" |
+| AppStdout, AppStderr | `logs\logger.log`, rotated at 10 MB | one log, never fills the disk |
+| AppEnvironmentExtra | `PYTHONUTF8=1` | UTF-8 log lines |
+| `sc failure` | restart after 60 s (3 times, counter reset daily) | if NSSM itself dies |
+| Permissions on `C:\aqms` | owner Administrators; Administrators + SYSTEM full control; Users read only | the service runs `nssm.exe`, Python and the logger code from here as SYSTEM: a folder made at the root of C: lets every user change it, which would let any user run code as SYSTEM |
+| Permissions on `.env` and `<database>.lock` | Administrators + SYSTEM only | the MQTT password; and no other user can hold the lock that keeps the service from starting |
 
-rem restart on any exit, after 10 s
-%NSSM% set AQMS-Logger AppExit Default Restart
-%NSSM% set AQMS-Logger AppRestartDelay 10000
+View or change them by hand: `C:\aqms\nssm.exe edit AQMS-Logger`.
 
-rem graceful stop: Ctrl+C first, give it 10 s to close the analyzers / SQLite
-%NSSM% set AQMS-Logger AppStopMethodConsole 10000
-
-rem one log file, rotated at 10 MB so it never fills the disk
-%NSSM% set AQMS-Logger AppStdout C:\aqms\logger\logs\logger.log
-%NSSM% set AQMS-Logger AppStderr C:\aqms\logger\logs\logger.log
-%NSSM% set AQMS-Logger AppRotateFiles 1
-%NSSM% set AQMS-Logger AppRotateOnline 1
-%NSSM% set AQMS-Logger AppRotateBytes 10485760
-
-rem UTF-8 log output (the log lines contain characters like the arrow)
-%NSSM% set AQMS-Logger AppEnvironmentExtra PYTHONUTF8=1
-
-rem if NSSM itself ever dies, Windows restarts the service
-sc failure AQMS-Logger reset= 86400 actions= restart/60000/restart/60000/restart/60000
-
-%NSSM% start AQMS-Logger
-```
-
-## 3. Verify
+## 3. Acceptance test (once, after installing)
+Health check at any time (read only, safe while the logger runs), from a Command Prompt
+opened **as administrator** (it reads `.env`, which only administrators can):
 ```
 cd C:\aqms\logger
 .venv\Scripts\python -m aqms_logger.status --config config.yaml
 ```
-One screen with the service state, the age of the last stored minute, the rows still
-waiting for the server, and per instrument OK / CALIBRATING / NO ANSWER with its values.
-It ends with `RESULT: OK` or a list of what needs attention (exit code 0 / 1).
+One screen with the service state and whether it starts at boot, the age of the last stored
+minute, the rows still waiting for the server, and per instrument OK / CALIBRATING /
+NO ANSWER with its values. It ends with `RESULT: OK` or a list of what needs attention
+(exit code 0 / 1).
+
+Then test the cases it exists for, and write down the result:
+
+| Test | Expected |
+|---|---|
+| Restart the PC and **do not log in** | the dashboard gets data again within ~5 min |
+| Task Manager > Details > end `python.exe` (the logger) | a new "AQMS logger ... starting" line in the log within ~15 s |
+| Unplug the network cable, restart the PC, wait 10 min, plug it back | "Waiting to send to server" goes back to 0; no gap on the dashboard |
+| Switch the PC off at the wall, wait, switch on | the PC starts by itself (section 4) and the logger runs |
+| Start a second copy in a console window | it refuses: "another AQMS logger is already running" |
+| `net stop AQMS-Logger`, then `net start AQMS-Logger` | the watchdog reports "logger stopped" (not "connection lost"), then online |
 
 Watch the log live (PowerShell):
 ```
 Get-Content C:\aqms\logger\logs\logger.log -Wait -Tail 20
 ```
-Then **reboot the PC and do not log in**: the dashboard should keep getting data.
-
 Alerts by Telegram / email when the station or an instrument stops: the server's
 `aqms-watchdog` ([../../watchdog/README.md](../../watchdog/README.md)).
 
@@ -86,19 +102,47 @@ A service only starts if Windows starts. On the station PC:
   powercfg /change standby-timeout-ac 0
   powercfg /change hibernate-timeout-ac 0
   ```
+- **The right time**: every minute is stamped with the PC clock. Keep Windows time sync on
+  (Command Prompt as Administrator), then check `Last Successful Sync Time`:
+  ```
+  sc config w32time start= auto
+  net start w32time
+  w32tm /config /manualpeerlist:"time.windows.com,0x9 pool.ntp.org,0x9" /syncfromflags:manual /update
+  w32tm /resync
+  w32tm /query /status
+  ```
+  If the clock is wrong after a power cut (flat clock battery on the mainboard), the logger
+  stores nothing until it is right and logs an ERROR about the PC clock: set the time and
+  replace the battery.
 - A UPS is recommended; the SQLite buffer resends anything missed once MQTT is back.
+
+## Updating the logger code
+```
+net stop AQMS-Logger
+```
+Copy the new code over `C:\aqms\logger\` (keep `config.yaml`, `.env`, the `.db` files and
+`logs\`), then run `install-service.ps1` again (section 2): it installs new requirements,
+starts the service and checks it.
 
 ## Day-to-day
 ```
-%NSSM% restart AQMS-Logger      # after editing config.yaml or .env
-%NSSM% stop AQMS-Logger         # before updating the code, then start again
-%NSSM% edit AQMS-Logger         # GUI to view / change all the settings above
-%NSSM% remove AQMS-Logger confirm
+net stop AQMS-Logger                       # stop (graceful)
+net start AQMS-Logger                      # start
+C:\aqms\nssm.exe restart AQMS-Logger       # after editing config.yaml or .env
+C:\aqms\nssm.exe edit AQMS-Logger          # GUI to view / change the settings above
+```
+Remove the service (keeps the folder, data and logs):
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\windows\uninstall-service.ps1
 ```
 
 ## Notes
+- Only administrators can change `C:\aqms` after the installer has run (it sets this), so
+  copy new code and edit `config.yaml` / `.env` as administrator. The installer takes
+  `nssm.exe` only from `C:\aqms` (or `-Nssm`), never from PATH, and refuses a logger folder
+  directly on a drive, in a user profile or in a Windows folder.
 - Keep `C:\aqms\logger\` **outside** OneDrive so `.env`, `config.yaml`, and the SQLite
   buffer are not synced to the cloud.
-- The service runs as LocalSystem, which can reach the LAN analyzers; no password needed.
-- Only one logger may run at a time: close any logger running in a console window
-  before starting the service.
+- One logger per database: a second copy (for example a commissioning spot read with
+  `--once` while the service runs) waits 5 s and exits with "another AQMS logger is already
+  running". Stop the service first (`net stop AQMS-Logger`) and start it again afterwards.

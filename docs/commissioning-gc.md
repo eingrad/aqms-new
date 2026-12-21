@@ -69,7 +69,9 @@ Copy the `gc_alpha115` block from `config.example.yaml` into `config.yaml`, then
 - `channel:` leave `1` unless the probe showed another channel for the ambient data.
 
 ## 6. Verify one read (no broker)
+Stop the logger service first: a second copy of the logger refuses to run.
 ```
+net stop AQMS-Logger
 .venv\Scripts\python -m aqms_logger.main --config config.yaml --once --no-mqtt
 ```
 - `CH4` / `NMHC` equal the last results on the GC screen (×1000 if the GC shows ppm), status `0`.
@@ -77,9 +79,9 @@ Copy the `gc_alpha115` block from `config.example.yaml` into `config.yaml`, then
 - `GC_STATUS` 0 and `GC_DATA_AGE` in seconds.
 - `4` (comm-fail) on every row: recheck host / port / unit and step 2.
 
-## 7. Restart the logger service
+## 7. Start the logger service again
 ```
-nssm restart AQMS-Logger
+net start AQMS-Logger
 ```
 The log shows `gc_alpha115: GC component 1 'Methane' -> CH4 (ppb)` once per connection.
 

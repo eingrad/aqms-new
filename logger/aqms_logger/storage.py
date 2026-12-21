@@ -100,6 +100,14 @@ class Storage:
     def count_unsynced(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM readings WHERE synced = 0").fetchone()[0]
 
+    def latest_minute(self, station_id: str) -> datetime | None:
+        """The newest stored minute of a station (UTC), None while the database is empty."""
+        newest = self.conn.execute("SELECT MAX(time) FROM readings WHERE station_id = ?",
+                                   (station_id,)).fetchone()[0]
+        if newest is None:
+            return None
+        return datetime.strptime(newest, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
     def prune(self, retention_days: int) -> int:
         cutoff = _iso(datetime.now(timezone.utc) - timedelta(days=retention_days))
         cur = self.conn.execute(

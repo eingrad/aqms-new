@@ -118,3 +118,57 @@ def test_main_exit_codes(tmp_path, monkeypatch):
     _db(tmp_path, {datetime.now(timezone.utc).replace(second=0, microsecond=0): {"PM2_5": 5.0}})
     assert status.main(["--config", cfg, "--service", ""]) == 0
     assert status.main(["--config", str(tmp_path / "missing.yaml")]) == 2
+
+
+SC_QC = """[SC] QueryServiceConfig SUCCESS
+
+SERVICE_NAME: AQMS-Logger
+        TYPE               : 10  WIN32_OWN_PROCESS
+        START_TYPE         : {start}
+        ERROR_CONTROL      : 1   NORMAL
+        BINARY_PATH_NAME   : C:\\aqms\\nssm.exe
+"""
+
+
+def test_parse_start_type():
+    assert status.parse_start_type(SC_QC.format(start="2   AUTO_START  (DELAYED)")) == \
+        "AUTO_START (DELAYED)"
+    assert status.parse_start_type(SC_QC.format(start="2   AUTO_START")) == "AUTO_START"
+    assert status.parse_start_type(SC_QC.format(start="3   DEMAND_START")) == "DEMAND_START"
+    assert status.parse_start_type(SC_QC.format(start="4   DISABLED")) == "DISABLED"
+    assert status.parse_start_type("[SC] OpenService FAILED 1060:") is None
+
+
+def test_service_not_installed_is_a_problem(tmp_path):
+    _, problems = status.report(CFG, _db(tmp_path, _hour(GOOD)), NOW, ("AQMS-Logger", "NOT INSTALLED"))
+    assert problems == ["service AQMS-Logger is not installed - nothing starts the logger after a "
+                        "reboot or power cut (install it: deploy\\windows\\install-service.ps1)"]
+
+
+def test_service_started_by_hand_only_is_a_problem(tmp_path):
+    lines, problems = status.report(CFG, _db(tmp_path, _hour(GOOD)), NOW,
+                                    ("AQMS-Logger", "RUNNING"), "DEMAND_START")
+    assert "Starts at boot:".ljust(28) + "NO (started by hand only)" in lines
+    assert problems == ["service AQMS-Logger is set to DEMAND_START - it will not start after a "
+                        "reboot or power cut (fix: deploy\\windows\\install-service.ps1)"]
+
+
+def test_delayed_auto_start_is_ok(tmp_path):
+    lines, problems = status.report(CFG, _db(tmp_path, _hour(GOOD)), NOW,
+                                    ("AQMS-Logger", "RUNNING"), "AUTO_START (DELAYED)")
+    assert "Starts at boot:".ljust(28) + "yes (delayed start)" in lines
+    assert problems == []
+
+
+def test_last_minute(tmp_path, monkeypatch, capsys):
+    (tmp_path / "config.yaml").write_text(
+        "station_id: TEST\nsqlite_path: logger.db\nmqtt: {host: x}\ndevices: []\n", encoding="utf-8")
+    cfg = str(tmp_path / "config.yaml")
+    assert status.main(["--config", cfg, "--last-minute"]) == 2          # no database yet
+    _db(tmp_path, {})
+    capsys.readouterr()
+    assert status.main(["--config", cfg, "--last-minute"]) == 2          # no minute stored yet
+    assert capsys.readouterr().out == ""
+    _db(tmp_path, _hour(GOOD))
+    assert status.main(["--config", cfg, "--last-minute"]) == 0
+    assert capsys.readouterr().out == "2026-11-16T08:15:00Z\n"
