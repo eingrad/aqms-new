@@ -54,3 +54,6 @@ Cloudflare tunnel as `wss://mqtt.myaqms.com`.
   container names (`aqms-db`, `aqms-mqtt`, `aqms-redis`) and pulls passwords from the env.
 - The station **logger** connects with: `host: mqtt.myaqms.com`, `port: 443`,
   `transport: websockets`, `tls: true`, `username: aqms_station`.
+- Minutes missing in `readings`? `../ingest/tools/missing_minutes.sql` lists them, the station
+  logger sends them again from its own database, and `../ingest/tools/refresh_hourly.sql`
+  recalculates the hourly averages ([../logger/deploy/backfill.md](../logger/deploy/backfill.md)).

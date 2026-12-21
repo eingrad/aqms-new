@@ -14,7 +14,8 @@ from .storage import BASE_COLUMNS, Storage
 log = logging.getLogger(__name__)
 
 
-def _row_to_payload(row: dict) -> dict:
+def row_to_payload(row: dict) -> dict:
+    """The MQTT message for one stored wide row (also used by the backfill tool)."""
     values = {k: v for k, v in row.items() if k not in BASE_COLUMNS and v is not None}
     return {"station_id": row["station_id"], "ts": row["time"], "values": values}
 
@@ -30,7 +31,7 @@ def flush(storage: Storage, publisher: MqttPublisher, topic: str,
 
     sent = 0
     for row in storage.fetch_unsynced(max_rows):
-        if publisher.publish_json(topic, _row_to_payload(row)):
+        if publisher.publish_json(topic, row_to_payload(row)):
             storage.mark_synced(row["time"], row["station_id"])
             sent += 1
         else:

@@ -209,7 +209,7 @@ def report(cfg: LoggerConfig, conn: sqlite3.Connection, now: datetime,
     return lines, problems
 
 
-def _db_path(config_path: str, cfg: LoggerConfig) -> str:
+def db_path(config_path: str, cfg: LoggerConfig) -> str:
     """sqlite_path from the config; relative paths are next to config.yaml (the service's folder)."""
     path = cfg.sqlite_path
     if os.path.isabs(path):
@@ -248,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:                         # missing file, bad YAML, missing .env var
         print(f"Cannot read {args.config}: {exc}")
         return 2
-    db = args.db or _db_path(args.config, cfg)
+    db = args.db or db_path(args.config, cfg)
     if not os.path.exists(db):
         print(f"No logger database at {db} - has the logger run with this config?")
         return 2

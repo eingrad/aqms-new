@@ -32,14 +32,17 @@ def _now_iso() -> str:
 
 
 class MqttPublisher:
-    def __init__(self, cfg: MqttConfig, status_topic: str | None = None, station_id: str = ""):
+    def __init__(self, cfg: MqttConfig, status_topic: str | None = None, station_id: str = "",
+                 clean_session: bool = False):
         self.cfg = cfg
         self.status_topic = status_topic
         self.station_id = station_id
         self._client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=cfg.client_id,
-            clean_session=False,          # keep session so QoS1 survives brief drops
+            # the logger keeps its session so QoS1 survives brief drops; a short-lived
+            # connection (the backfill tool) leaves nothing behind on the broker
+            clean_session=clean_session,
             transport=cfg.transport,      # "tcp" or "websockets"
         )
         if cfg.transport == "websockets":
@@ -121,7 +124,8 @@ class MqttPublisher:
         else:
             log.warning("MQTT connect failed: %s", reason_code)
 
-    def _on_disconnect(self, client, userdata, *args):
-        # signature differs slightly across paho builds; reason code is the last positional
-        reason = args[-1] if args else "unknown"
-        log.warning("MQTT disconnected (%s); auto-reconnecting", reason)
+    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
+        if reason_code == 0:              # close() asked for it
+            log.info("MQTT disconnected")
+        else:
+            log.warning("MQTT disconnected (%s); auto-reconnecting", reason_code)

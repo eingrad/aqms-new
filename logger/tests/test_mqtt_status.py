@@ -78,3 +78,17 @@ def test_no_status_without_topic(monkeypatch):
     pub._on_connect(pub._client, None, None, 0)
     pub.close()
     assert pub._client.will is None and pub._client.published == []
+
+
+def test_disconnect_log_names_the_reason(monkeypatch, caplog):
+    from paho.mqtt.packettypes import PacketTypes
+    from paho.mqtt.reasoncodes import ReasonCode
+    pub = _publisher(monkeypatch)
+    with caplog.at_level("INFO", logger="aqms_logger.mqtt_publisher"):
+        # paho callback API version 2: (client, userdata, disconnect_flags, reason_code, properties)
+        pub._on_disconnect(None, None, None, ReasonCode(PacketTypes.DISCONNECT, "Normal disconnection"), None)
+        pub._on_disconnect(None, None, None, ReasonCode(PacketTypes.CONNACK, "Not authorized"), None)
+    clean, lost = caplog.records
+    assert (clean.levelname, clean.getMessage()) == ("INFO", "MQTT disconnected")
+    assert lost.levelname == "WARNING"
+    assert lost.getMessage() == "MQTT disconnected (Not authorized); auto-reconnecting"
