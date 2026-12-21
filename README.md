@@ -56,6 +56,8 @@ Is it running and getting data from every instrument? (read only, safe while it 
 ```bash
 python -m aqms_logger.status --config config.yaml
 ```
+Minutes missing on the server? The logger keeps 30 days of them: list the gaps on the server,
+then check and send them again from the station PC ([logger/deploy/backfill.md](logger/deploy/backfill.md)).
 
 **Commissioning the Fidas** — follow [docs/commissioning-fidas.md](docs/commissioning-fidas.md). Two helpers:
 ```bash
