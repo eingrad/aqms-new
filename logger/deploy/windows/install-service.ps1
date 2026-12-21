@@ -11,7 +11,8 @@
     config.yaml or .env, or to repair the service settings. In order it:
       1. checks the PC: administrator, logger folder outside OneDrive, config.yaml present,
          NSSM 2.24-101 or newer, no other copy of the logger running; lists any old way of
-         starting the logger (Startup folder, scheduled task, Run key) that should be removed;
+         starting the logger (Startup folder, scheduled task or Run key that runs aqms_logger)
+         that should be removed;
          makes the folder holding the logger and nssm.exe (C:\aqms) changeable by
          administrators only, since the service runs its programs as SYSTEM
       2. creates .venv if missing (refusing the Microsoft Store Python, which a service cannot
@@ -28,7 +29,7 @@
 .PARAMETER LoggerDir
     The logger folder. Default: two levels above this script (C:\aqms\logger).
 .PARAMETER Nssm
-    nssm.exe. Default: nssm.exe next to the logger folder (C:\aqms\nssm.exe), else on PATH.
+    nssm.exe. Default: nssm.exe next to the logger folder (C:\aqms\nssm.exe); never from PATH.
 .PARAMETER Python
     python.exe used to create .venv when it does not exist. Default: the py launcher (py -3).
 #>
@@ -108,8 +109,20 @@ function Get-OtherLoggers([int]$ServicePid) {
     }
 }
 
+function Get-ScriptText([string]$Text) {
+    # A shortcut, task or Run entry often starts the logger through a .bat (.cmd, .ps1, .vbs)
+    # file: the text of the script files that a command line names
+    $out = ''
+    foreach ($m in [regex]::Matches($Text, '[A-Za-z]:\\[^"<>|*?:\r\n]*?\.(bat|cmd|ps1|vbs)\b')) {
+        try { $out += ' ' + (Get-Content -LiteralPath $m.Value -Raw -ErrorAction Stop) } catch { }
+    }
+    $out
+}
+
 function Find-OldStarters {
-    # Other ways the logger may be started (the old system used an auto-login + Startup hack)
+    # Other ways the logger may be started (the old system used an auto-login + Startup hack).
+    # Only entries that run aqms_logger count: other AQMS programs on the PC (such as the old
+    # system's collectors or a shortcut that opens its HMI page) are not this logger.
     $found = @()
     $dirs = @(Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp')
     $users = Split-Path $env:PUBLIC -Parent
@@ -127,12 +140,13 @@ function Find-OldStarters {
             } elseif ($f.Extension -match '^\.(bat|cmd|ps1|vbs)$') {
                 $text += ' ' + (Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue)
             }
-            if ($text -match 'aqms') { $found += "Startup folder: $($f.FullName)" }
+            if (($text + (Get-ScriptText $text)) -match 'aqms_logger') { $found += "Startup folder: $($f.FullName)" }
         }
     }
     foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
         if ($t.TaskPath -like '\Microsoft\*') { continue }
-        if (($t.Actions | Format-List * | Out-String) -match 'aqms') {
+        $text = $t.Actions | Format-List * | Out-String -Width 4096
+        if (($text + (Get-ScriptText $text)) -match 'aqms_logger') {
             $found += "Scheduled task: $($t.TaskPath)$($t.TaskName) ($($t.State))"
         }
     }
@@ -144,7 +158,8 @@ function Find-OldStarters {
         if (-not $item) { continue }
         foreach ($p in $item.PSObject.Properties) {
             if ($p.Name -like 'PS*') { continue }
-            if (("$($p.Name) $($p.Value)") -match 'aqms') { $found += "Run entry: $key\$($p.Name)" }
+            $text = "$($p.Name) $($p.Value)"
+            if (($text + (Get-ScriptText $text)) -match 'aqms_logger') { $found += "Run entry: $key\$($p.Name)" }
         }
     }
     $found
@@ -317,8 +332,11 @@ if ($baseHome -match '\\WindowsApps\\') {
                        "delete $LoggerDir\.venv and run this again.")
 }
 if ($baseHome -like "$env:SystemDrive\Users\*") {
-    Write-Note ("Python is installed for one user only ($baseHome). The service can run it, but it " +
-                'breaks if that user removes or upgrades Python: "Install for all users" is safer.')
+    Write-Note ("Python is installed for one user only ($baseHome). The service runs it as SYSTEM, " +
+                'so that user, or a program they run, can change what runs as SYSTEM, and the service ' +
+                'breaks if they remove or upgrade Python. Safer: install Python from python.org with ' +
+                '"Install for all users", delete .venv and run this again with -Python and the path ' +
+                'of that python.exe (C:\Program Files\Python3xx\python.exe).')
 }
 $r = Invoke-Native $script:VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check',
                                         '--quiet', '-r', (Join-Path $LoggerDir 'requirements.txt'))
