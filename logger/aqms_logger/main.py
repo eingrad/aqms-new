@@ -13,6 +13,9 @@ Unattended start at boot (Windows service):
     neither bursts the polling of the instruments nor pauses it;
   - a minute is stored only if the PC clock is plausible (clock.MinuteGate): never stamped
     before the newest stored minute or with a reset clock.
+
+Every read is timed: about ten minutes after the start, then once an hour and at the stop, the
+log shows how long the instruments take to answer ("read times", read_timing.ReadTimer).
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ from .config import load_config
 from .instance_lock import AlreadyRunning, InstanceLock
 from .live_redis import LivePublisher
 from .mqtt_publisher import MqttPublisher
+from .read_timing import ReadTimer
 from .storage import Storage
 
 log = logging.getLogger("aqms_logger")
@@ -70,10 +74,15 @@ def _print_readings(readings) -> None:
         print(f"{r.device:<12}{r.parameter:<22}{cell}  {r.unit:<9}{r.status}")
 
 
-def _read_all(adapters, ts):
+def _read_all(adapters, ts, timer: ReadTimer | None = None):
     readings = []
     for adapter in adapters:
-        readings += adapter.read(ts)
+        started = time.perf_counter()
+        got = adapter.read(ts)
+        if timer is not None:
+            timer.device(adapter.name, time.perf_counter() - started,
+                         any(r.value is not None for r in got))
+        readings += got
     return readings
 
 
@@ -92,6 +101,11 @@ def _finalize_minute(minute_dt, averaged, storage, publisher, live, cfg):
         pruned = storage.prune(cfg.retention_days)
         if pruned:
             log.info("pruned %d old synced rows", pruned)
+
+
+def _log_read_times(timer: ReadTimer) -> None:
+    for line in timer.summary(time.monotonic()):
+        log.info("%s", line)
 
 
 def run(config_path: str, once: bool = False, no_mqtt: bool = False) -> None:
@@ -134,6 +148,7 @@ def _run(cfg, once: bool, no_mqtt: bool) -> None:
 
     live = LivePublisher(cfg.redis)
 
+    timer = None
     try:
         if once:
             # single spot read (no averaging) for commissioning
@@ -157,6 +172,7 @@ def _run(cfg, once: bool, no_mqtt: bool) -> None:
         gate = MinuteGate(int(newest.timestamp()) if newest else None)
         current_minute = (int(time.time()) // 60) * 60
         next_sample = time.monotonic()
+        timer = ReadTimer(sample_interval, time.monotonic())
         while _running:
             now = time.time()
             this_minute = (int(now) // 60) * 60
@@ -168,8 +184,13 @@ def _run(cfg, once: bool, no_mqtt: bool) -> None:
                 if gate.accept(current_minute):
                     _finalize_minute(minute_dt, averaged, storage, publisher, live, cfg)
                 current_minute = this_minute
+                if timer.due(time.monotonic()):
+                    _log_read_times(timer)
 
-            agg.add(_read_all(adapters, datetime.fromtimestamp(now, tz=timezone.utc)))
+            started = time.perf_counter()
+            readings = _read_all(adapters, datetime.fromtimestamp(now, tz=timezone.utc), timer)
+            timer.round(time.perf_counter() - started)
+            agg.add(readings)
 
             # pace on the monotonic clock: a step of the PC clock neither bursts nor pauses the
             # polling; after a slow round (an instrument timing out) go on from now, no catch-up
@@ -185,6 +206,8 @@ def _run(cfg, once: bool, no_mqtt: bool) -> None:
             publisher.close()
         live.close()
         storage.close()
+        if timer is not None:
+            _log_read_times(timer)                 # the period up to the stop
         log.info("stopped")
 
 

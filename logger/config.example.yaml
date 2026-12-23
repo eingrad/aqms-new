@@ -3,6 +3,7 @@
 
 station_id: example_station_id # unique station ID (used in MQTT topic and SQLite table)
 sample_interval_seconds: 5 # how often to sample within each minute (averaged into the stored value)
+#   one round of all instruments must fit well inside it: see "read times" in the log (hourly)
 poll_interval_seconds: 60 # store/publish cadence: one AVERAGED row per minute (UTC)
 sqlite_path: example.db # local store #1 (also the store-and-forward buffer)
 retention_days: 30 # prune SYNCED rows older than this from SQLite

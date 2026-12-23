@@ -136,6 +136,25 @@ Remove the service (keeps the folder, data and logs):
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\aqms\logger\deploy\windows\uninstall-service.ps1
 ```
 
+## How long the instruments take to answer
+The logger times every read. About ten minutes after it starts, then once an hour and when it
+stops, `logs\logger.log` gets one line for the whole round and one per instrument:
+```
+read times, last 60 min: a round of all instruments took avg 420 ms, slowest 1850 ms; longer than the 5 s sample interval: 0 of 720 rounds
+read times: fidas avg 38 ms, slowest 210 ms (720 reads)
+read times: fpi_o3 avg 85 ms, slowest 310 ms (718 reads); without data: 2 reads, slowest 1503 ms
+```
+Show the latest summary (PowerShell; `-Last 7` = the round line plus six instruments):
+```
+Select-String -Path C:\aqms\logger\logs\*.log -Pattern 'read times' | Select-Object -Last 7 | ForEach-Object Line
+```
+- A round reads every instrument once and has to fit well inside `sample_interval_seconds`
+  (5 s). When one takes longer, the next sample starts at once and that minute gets fewer
+  samples; the instrument lines show which one is slow.
+- avg and slowest count the reads that got an answer. "without data" counts reads that got
+  none: no answer within the instrument's `timeout`, or a gas analyzer or the GC being left
+  alone for `retry_seconds` after a failure (those take almost no time).
+
 ## Notes
 - Only administrators can change `C:\aqms` after the installer has run (it sets this), so
   copy new code and edit `config.yaml` / `.env` as administrator. The installer takes

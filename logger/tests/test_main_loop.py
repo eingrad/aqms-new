@@ -28,6 +28,9 @@ class FakeClock:
     def monotonic(self):
         return self.mono
 
+    def perf_counter(self):                       # read times are measured on this one
+        return self.mono
+
     def sleep(self, seconds):
         self.wall += seconds
         self.mono += seconds
@@ -156,3 +159,44 @@ def test_second_copy_is_refused(tmp_path, run_logger, monkeypatch):
     finally:
         holder.release()
     assert not (tmp_path / "logger.db").exists()         # the second copy never opened it
+
+
+def _read_time_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("read times")]
+
+
+def test_read_times_are_logged_ten_minutes_after_the_start_and_at_the_stop(run_logger, caplog):
+    caplog.set_level(logging.INFO)
+    run_logger(polls=140)                     # 10:00:07 .. 10:11:42; each poll takes 0.2 s
+    lines = _read_time_lines(caplog)
+    assert lines == [
+        # at 10:10:02, the minute end about 10 minutes after the start: polls 1..119
+        "read times, last 10 min: a round of all instruments took avg 200 ms, slowest 200 ms; "
+        "longer than the 5 s sample interval: 0 of 119 rounds",
+        "read times: dev avg 200 ms, slowest 200 ms (119 reads)",
+        # at the stop: polls 120..140
+        "read times, last 2 min: a round of all instruments took avg 200 ms, slowest 200 ms; "
+        "longer than the 5 s sample interval: 0 of 21 rounds",
+        "read times: dev avg 200 ms, slowest 200 ms (21 reads)",
+    ]
+
+
+def test_a_slow_answer_shows_in_the_read_times(run_logger, caplog):
+    caplog.set_level(logging.INFO)
+    run_logger(polls=20, events={5: {"slow": 6}})    # poll 5 takes 6.2 s, longer than 5 s
+    lines = _read_time_lines(caplog)                 # under 10 minutes: only at the stop
+    assert lines == [
+        "read times, last 2 min: a round of all instruments took avg 500 ms, slowest 6200 ms; "
+        "longer than the 5 s sample interval: 1 of 20 rounds",
+        "read times: dev avg 500 ms, slowest 6200 ms (20 reads)",
+    ]
+
+
+def test_read_times_then_every_hour(run_logger, caplog):
+    caplog.set_level(logging.INFO)
+    run_logger(polls=900)                     # 10:00:07 .. 11:15:02
+    lines = _read_time_lines(caplog)
+    assert len(lines) == 6                    # 10:10:02, 11:10:02 and the stop; 2 lines each
+    assert lines[2] == ("read times, last 60 min: a round of all instruments took avg 200 ms, "
+                        "slowest 200 ms; longer than the 5 s sample interval: 0 of 720 rounds")
+    assert lines[3] == "read times: dev avg 200 ms, slowest 200 ms (720 reads)"
